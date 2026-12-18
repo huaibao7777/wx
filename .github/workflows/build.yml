@@ -1,0 +1,244 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/com/example/wxantirevoke app/src/main/res/values app/src/main/assets
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'WxAntiRevoke'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.example.wxantirevoke'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.wxantirevoke'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.debug
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          dependencies {
+              compileOnly 'de.robv.android.xposed:api:82'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="WxAntiRevoke" android:allowBackup="false">
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposeddescription" android:value="WeChat anti-revoke" />
+                  <meta-data android:name="xposedminversion" android:value="93" />
+                  <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/arrays.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string-array name="xposed_scope">
+                  <item>com.tencent.mm</item>
+              </string-array>
+          </resources>
+          EOF
+
+          printf 'com.example.wxantirevoke.Entry\n' > app/src/main/assets/xposed_init
+
+          cat > app/src/main/java/com/example/wxantirevoke/Entry.java <<'EOF'
+          package com.example.wxantirevoke;
+
+          import android.util.Log;
+          import java.lang.reflect.Method;
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          public class Entry implements IXposedHookLoadPackage {
+
+              private static final String TAG = "WxAntiRevoke";
+              private static final String WECHAT = "com.tencent.mm";
+
+              // true = 只打日志找 hook 点；定位好后改 false 才真正拦截
+              private static final boolean DISCOVERY = true;
+
+              // 定位到后填这里（类名/方法名每个微信版本都不同）
+              private static final String RECALL_HANDLER_CLASS  = "";
+              private static final String RECALL_HANDLER_METHOD = "";
+              private static final String STORAGE_CLASS         = "";
+              private static final String STORAGE_DELETE_METHOD = "";
+
+              private static final ThreadLocal<Boolean> IN_RECALL = new ThreadLocal<Boolean>() {
+                  @Override protected Boolean initialValue() { return Boolean.FALSE; }
+              };
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
+                  if (!WECHAT.equals(lp.packageName)) return;
+                  ClassLoader cl = lp.classLoader;
+                  try { hookWcdb(cl); } catch (Throwable t) { XposedBridge.log(TAG + " hookWcdb: " + Log.getStackTraceString(t)); }
+                  if (!DISCOVERY) {
+                      try { hookReal(cl); } catch (Throwable t) { XposedBridge.log(TAG + " hookReal: " + Log.getStackTraceString(t)); }
+                  }
+                  XposedBridge.log(TAG + ": loaded, DISCOVERY=" + DISCOVERY);
+              }
+
+              private void hookWcdb(ClassLoader cl) {
+                  String[] names = { "com.tencent.wcdb.database.SQLiteDatabase", "android.database.sqlite.SQLiteDatabase" };
+                  for (String n : names) {
+                      try { hookOne(cl.loadClass(n)); } catch (Throwable ignore) {}
+                  }
+              }
+
+              private void hookOne(Class<?> db) {
+                  XposedBridge.hookAllMethods(db, "insert", new XC_MethodHook() {
+                      @Override protected void beforeHookedMethod(MethodHookParam p) {
+                          try {
+                              String a = argsToString(p.args);
+                              if (a.contains("revokemsg")) { XposedBridge.log(TAG + " [INSERT revoke sysmsg] " + a); dumpStack(); }
+                          } catch (Throwable ignore) {}
+                      }
+                  });
+                  XposedBridge.hookAllMethods(db, "delete", new XC_MethodHook() {
+                      @Override protected void beforeHookedMethod(MethodHookParam p) {
+                          try {
+                              String a = argsToString(p.args);
+                              if (a.toLowerCase().contains("message")) { XposedBridge.log(TAG + " [DELETE] " + a); dumpStack(); }
+                          } catch (Throwable ignore) {}
+                      }
+                  });
+                  XposedBridge.hookAllMethods(db, "update", new XC_MethodHook() {
+                      @Override protected void beforeHookedMethod(MethodHookParam p) {
+                          try {
+                              String a = argsToString(p.args);
+                              if (a.toLowerCase().contains("message")) { XposedBridge.log(TAG + " [UPDATE] " + a); dumpStack(); }
+                          } catch (Throwable ignore) {}
+                      }
+                  });
+              }
+
+              private void hookReal(ClassLoader cl) throws Throwable {
+                  Class<?> handler = XposedHelpers.findClass(RECALL_HANDLER_CLASS, cl);
+                  XposedBridge.hookAllMethods(handler, RECALL_HANDLER_METHOD, new XC_MethodHook() {
+                      @Override protected void beforeHookedMethod(MethodHookParam p) { IN_RECALL.set(Boolean.TRUE); }
+                      @Override protected void afterHookedMethod(MethodHookParam p) { IN_RECALL.set(Boolean.FALSE); }
+                  });
+                  Class<?> storage = XposedHelpers.findClass(STORAGE_CLASS, cl);
+                  for (Method m : storage.getDeclaredMethods()) {
+                      if (!m.getName().equals(STORAGE_DELETE_METHOD)) continue;
+                      XposedBridge.hookMethod(m, new XC_MethodHook() {
+                          @Override protected void beforeHookedMethod(MethodHookParam p) {
+                              if (Boolean.TRUE.equals(IN_RECALL.get())) {
+                                  XposedBridge.log(TAG + " blocked delete during recall");
+                                  p.setResult(null);
+                              }
+                          }
+                      });
+                  }
+                  XposedBridge.log(TAG + ": real hook installed");
+              }
+
+              private static String argsToString(Object[] args) {
+                  StringBuilder sb = new StringBuilder();
+                  for (int i = 0; i < args.length; i++) {
+                      if (i > 0) sb.append(" | ");
+                      try { sb.append(String.valueOf(args[i])); } catch (Throwable t) { sb.append("?"); }
+                  }
+                  return sb.toString();
+              }
+
+              private static void dumpStack() {
+                  StackTraceElement[] st = new Throwable().getStackTrace();
+                  StringBuilder sb = new StringBuilder("    stack:\n");
+                  int n = 0;
+                  for (StackTraceElement e : st) {
+                      String s = e.toString();
+                      if (s.contains("com.tencent.mm") && !s.contains("de.robv.android.xposed")) {
+                          sb.append("    at ").append(s).append('\n');
+                          if (++n >= 12) break;
+                      }
+                  }
+                  XposedBridge.log(sb.toString());
+              }
+          }
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Debug keystore
+        run: |
+          mkdir -p ~/.android
+          [ -f ~/.android/debug.keystore ] || keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Build APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Publish APK to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: WxAntiRevoke build ${{ github.run_number }}
+          files: app/build/outputs/apk/release/*.apk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
