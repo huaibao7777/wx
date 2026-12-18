@@ -21,7 +21,7 @@ jobs:
           }
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories { google(); mavenCentral() }
+              repositories { google(); mavenCentral(); maven { url 'https://api.xposed.info/' } }
           }
           rootProject.name = 'WxAntiRevoke'
           include ':app'
