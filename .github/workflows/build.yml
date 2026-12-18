@@ -94,6 +94,7 @@ jobs:
           package com.example.wxantirevoke;
 
           import android.util.Log;
+          import java.lang.reflect.Field;
           import java.lang.reflect.Method;
           import de.robv.android.xposed.IXposedHookLoadPackage;
           import de.robv.android.xposed.XC_MethodHook;
@@ -123,45 +124,56 @@ jobs:
               public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
                   if (!WECHAT.equals(lp.packageName)) return;
                   ClassLoader cl = lp.classLoader;
-                  try { hookWcdb(cl); } catch (Throwable t) { XposedBridge.log(TAG + " hookWcdb: " + Log.getStackTraceString(t)); }
+                  try { hookAll(cl); } catch (Throwable t) { XposedBridge.log(TAG + " hookAll: " + Log.getStackTraceString(t)); }
                   if (!DISCOVERY) {
                       try { hookReal(cl); } catch (Throwable t) { XposedBridge.log(TAG + " hookReal: " + Log.getStackTraceString(t)); }
                   }
-                  XposedBridge.log(TAG + ": loaded, DISCOVERY=" + DISCOVERY);
+                  XposedBridge.log(TAG + ": loaded in " + lp.processName + ", DISCOVERY=" + DISCOVERY);
               }
 
-              private void hookWcdb(ClassLoader cl) {
-                  String[] names = { "com.tencent.wcdb.database.SQLiteDatabase", "android.database.sqlite.SQLiteDatabase" };
-                  for (String n : names) {
-                      try { hookOne(cl.loadClass(n)); } catch (Throwable ignore) {}
+              private void hookAll(ClassLoader cl) {
+                  String[] dbs = { "com.tencent.wcdb.database.SQLiteDatabase", "android.database.sqlite.SQLiteDatabase" };
+                  for (String n : dbs) { try { hookDb(cl.loadClass(n)); } catch (Throwable ignore) {} }
+                  String[] stmts = { "com.tencent.wcdb.database.SQLiteStatement", "android.database.sqlite.SQLiteStatement" };
+                  for (String n : stmts) { try { hookStmt(cl.loadClass(n)); } catch (Throwable ignore) {} }
+              }
+
+              private void hookDb(Class<?> db) {
+                  String[] methods = { "insert", "insertOrThrow", "insertWithOnConflict", "replace",
+                                       "replaceOrThrow", "delete", "update", "updateWithOnConflict", "execSQL" };
+                  for (final String name : methods) {
+                      XposedBridge.hookAllMethods(db, name, new XC_MethodHook() {
+                          @Override protected void beforeHookedMethod(MethodHookParam p) {
+                              try {
+                                  String all = argsToString(p.args);
+                                  boolean isInsert = name.startsWith("insert") || name.startsWith("replace");
+                                  if (isInsert) {
+                                      if (!all.contains("revokemsg")) return;
+                                  } else {
+                                      if (!all.toLowerCase().contains("message")) return;
+                                  }
+                                  XposedBridge.log(TAG + " [DB." + name + "] " + cut(all, 600));
+                                  dumpStack();
+                              } catch (Throwable ignore) {}
+                          }
+                      });
                   }
               }
 
-              private void hookOne(Class<?> db) {
-                  XposedBridge.hookAllMethods(db, "insert", new XC_MethodHook() {
-                      @Override protected void beforeHookedMethod(MethodHookParam p) {
-                          try {
-                              String a = argsToString(p.args);
-                              if (a.contains("revokemsg")) { XposedBridge.log(TAG + " [INSERT revoke sysmsg] " + a); dumpStack(); }
-                          } catch (Throwable ignore) {}
-                      }
-                  });
-                  XposedBridge.hookAllMethods(db, "delete", new XC_MethodHook() {
-                      @Override protected void beforeHookedMethod(MethodHookParam p) {
-                          try {
-                              String a = argsToString(p.args);
-                              if (a.toLowerCase().contains("message")) { XposedBridge.log(TAG + " [DELETE] " + a); dumpStack(); }
-                          } catch (Throwable ignore) {}
-                      }
-                  });
-                  XposedBridge.hookAllMethods(db, "update", new XC_MethodHook() {
-                      @Override protected void beforeHookedMethod(MethodHookParam p) {
-                          try {
-                              String a = argsToString(p.args);
-                              if (a.toLowerCase().contains("message")) { XposedBridge.log(TAG + " [UPDATE] " + a); dumpStack(); }
-                          } catch (Throwable ignore) {}
-                      }
-                  });
+              private void hookStmt(Class<?> stmt) {
+                  String[] methods = { "executeInsert", "executeUpdateDelete", "execute" };
+                  for (final String name : methods) {
+                      XposedBridge.hookAllMethods(stmt, name, new XC_MethodHook() {
+                          @Override protected void beforeHookedMethod(MethodHookParam p) {
+                              try {
+                                  String sql = dumpSql(p.thisObject);
+                                  if (!sql.toLowerCase().contains("message")) return;
+                                  XposedBridge.log(TAG + " [STMT." + name + "] " + cut(sql, 600));
+                                  dumpStack();
+                              } catch (Throwable ignore) {}
+                          }
+                      });
+                  }
               }
 
               private void hookReal(ClassLoader cl) throws Throwable {
@@ -192,6 +204,28 @@ jobs:
                       try { sb.append(String.valueOf(args[i])); } catch (Throwable t) { sb.append("?"); }
                   }
                   return sb.toString();
+              }
+
+              private static String dumpSql(Object stmt) {
+                  StringBuilder sb = new StringBuilder();
+                  Class<?> c = stmt == null ? null : stmt.getClass();
+                  while (c != null && c != Object.class) {
+                      for (Field f : c.getDeclaredFields()) {
+                          try {
+                              if (f.getType() == String.class) {
+                                  f.setAccessible(true);
+                                  Object v = f.get(stmt);
+                                  if (v != null) sb.append(v).append(' ');
+                              }
+                          } catch (Throwable ignore) {}
+                      }
+                      c = c.getSuperclass();
+                  }
+                  return sb.toString();
+              }
+
+              private static String cut(String s, int n) {
+                  return s.length() > n ? s.substring(0, n) + "..." : s;
               }
 
               private static void dumpStack() {
